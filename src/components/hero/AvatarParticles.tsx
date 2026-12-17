@@ -9,8 +9,8 @@ import type { PointerPosition } from './AvatarModel';
  * The avatar renders as the normal mesh until the cursor touches it. On touch
  * it dissolves into a cloud of light blue points that keeps the avatar's exact
  * shape (sampled from its own skinned, posed surface, denser on the face and
- * glasses so they read clearly) and drifts gently. Points near the cursor swell and turn into crisp warm
- * white-gold dots (no glow). When the cursor leaves, the points
+ * glasses so they read clearly) and drifts gently. Points near the cursor swell and turn into crisp, solid,
+ * deeper blue dots (no glow). When the cursor leaves, the points
  * settle back onto the surface and the mesh takes over again.
  *
  * Touch screens have no hover, so a tap on the avatar plays the same effect
@@ -58,8 +58,8 @@ const REFORM_SPEED = 1.5;
 const NEAR_GROW = 2.2;
 /** How quickly the cursor's effect (look and growth) fades in and out, per second. */
 const NEAR_EASE = 7;
-/** The look particles near the cursor take on: a warm white-gold. */
-const ACCENT_COLOR = new THREE.Color('#ffe0a3');
+/** The colour particles near the cursor take on: a deeper, more saturated blue. */
+const ACCENT_COLOR = new THREE.Color('#2f7bff');
 /** The one colour every particle uses: a light blue that fits the site's accent. */
 const PARTICLE_COLOR = new THREE.Color('#9cc8ff');
 
@@ -155,7 +155,7 @@ const fragmentShader = /* glsl */ `
     float d = length(c);
     if (d > 0.5) discard;
     // Near the cursor a point turns into a crisp, solid dot (hard edge, full
-    // opacity) in the warm accent colour; further away it blends back to the
+    // opacity) in a deeper, richer blue; further away it blends back to the
     // usual soft light-blue point. No glow or brightening.
     float edge = mix(0.3, 0.44, vNear);
     float soft = 1.0 - smoothstep(edge, 0.5, d);
