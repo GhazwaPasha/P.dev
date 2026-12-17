@@ -9,7 +9,8 @@ import type { PointerPosition } from './AvatarModel';
  * The avatar renders as the normal mesh until the cursor touches it. On touch
  * it dissolves into a cloud of light blue points that keeps the avatar's exact
  * shape (sampled from its own skinned, posed surface, denser on the face and
- * glasses so they read clearly) and drifts gently. Points near the cursor glow. When the cursor leaves, the points
+ * glasses so they read clearly) and drifts gently. Points near the cursor swell and turn into crisp, solid,
+ * deeper blue dots (no glow). When the cursor leaves, the points
  * settle back onto the surface and the mesh takes over again.
  *
  * Touch screens have no hover, so a tap on the avatar plays the same effect
@@ -50,13 +51,15 @@ const HIT_REFRESH_SECONDS = 0.2;
 const DISSOLVE_SPEED = 1.7;
 const REFORM_SPEED = 1.5;
 /**
- * How much the glowing points near the cursor grow: right under the cursor a
- * point is (1 + GLOW_GROW) times its normal size, tapering to normal at the
- * edge of the glow.
+ * How much the points near the cursor grow: right under the cursor a point
+ * is (1 + NEAR_GROW) times its normal size, tapering to normal at the edge
+ * of the cursor's reach.
  */
-const GLOW_GROW = 2.2;
-/** How quickly the glow (and growth) fades in and out, per second. */
-const GLOW_EASE = 7;
+const NEAR_GROW = 2.2;
+/** How quickly the cursor's effect (look and growth) fades in and out, per second. */
+const NEAR_EASE = 7;
+/** The colour particles near the cursor take on: a deeper, more saturated blue. */
+const ACCENT_COLOR = new THREE.Color('#2f7bff');
 /** The one colour every particle uses: a light blue that fits the site's accent. */
 const PARTICLE_COLOR = new THREE.Color('#9cc8ff');
 
@@ -89,8 +92,8 @@ const vertexShader = /* glsl */ `
   uniform float uScale;
   uniform vec3 uRayOrigin;
   uniform vec3 uRayDir;
-  uniform float uGlowRadius;
-  uniform float uGlowOn;
+  uniform float uNearRadius;
+  uniform float uNearOn;
 
   attribute vec3 aNormal;
   attribute vec3 aDir;
@@ -98,7 +101,7 @@ const vertexShader = /* glsl */ `
 
   varying float vAlpha;
   varying float vShade;
-  varying float vGlow;
+  varying float vNear;
 
   void main() {
     vec3 p = position;
@@ -113,10 +116,11 @@ const vertexShader = /* glsl */ `
     );
     p += (aDir * (0.6 + 0.4 * sin(t)) + wobble * 0.45) * uDrift * uLoose;
 
-    // Glow on the particles nearest the cursor's ray (nothing moves aside).
+    // How close each particle is to the cursor's ray, 1 right under it and 0
+    // at the edge of its reach (nothing moves aside).
     vec3 toP = p - uRayOrigin;
     float d = length(toP - uRayDir * dot(toP, uRayDir));
-    vGlow = (1.0 - smoothstep(0.0, uGlowRadius, d)) * uGlowOn * uLoose;
+    vNear = (1.0 - smoothstep(0.0, uNearRadius, d)) * uNearOn * uLoose;
 
     // One colour for every point, with light shading by which way the surface
     // faces, so features like the nose, eyes and glasses still read.
@@ -131,28 +135,35 @@ const vertexShader = /* glsl */ `
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mv;
     float sizeJitter = 0.8 + 0.4 * fract(aSeed * 17.31);
-    // Glowing points also grow, up to (1 + GLOW_GROW) times their size right under
-    // the cursor, tapering off with the glow, so the closest are the biggest.
-    float grow = 1.0 + vGlow * ${GLOW_GROW.toFixed(2)};
+    // Points near the cursor also grow, up to (1 + NEAR_GROW) times their size
+    // right under it, tapering off with distance, so the closest are biggest.
+    float grow = 1.0 + vNear * ${NEAR_GROW.toFixed(2)};
     gl_PointSize = uSize * uScale * sizeJitter * (0.6 + 0.4 * r) * grow / max(-mv.z, 1e-4);
   }
 `;
 
 const fragmentShader = /* glsl */ `
   uniform vec3 uColor;
+  uniform vec3 uAccent;
 
   varying float vAlpha;
   varying float vShade;
-  varying float vGlow;
+  varying float vNear;
 
   void main() {
     vec2 c = gl_PointCoord - 0.5;
     float d = length(c);
     if (d > 0.5) discard;
-    float soft = 1.0 - smoothstep(0.3, 0.5, d);
-    vec3 col = uColor * vShade;
-    col = mix(col, vec3(1.0), vGlow * 0.75) * (1.0 + vGlow * 1.2);
-    gl_FragColor = vec4(col, vAlpha * soft);
+    // Near the cursor a point turns into a crisp, solid dot (hard edge, full
+    // opacity) in a deeper, richer blue; further away it blends back to the
+    // usual soft light-blue point. No glow or brightening.
+    float edge = mix(0.3, 0.44, vNear);
+    float soft = 1.0 - smoothstep(edge, 0.5, d);
+    vec3 base = uColor * vShade;
+    vec3 accent = uAccent * (0.88 + 0.12 * vShade);
+    vec3 col = mix(base, accent, vNear);
+    float alpha = vAlpha * soft;
+    gl_FragColor = vec4(col, alpha);
     // Same tone mapping and output colour space as the lit mesh.
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -360,7 +371,7 @@ export default function AvatarParticles({ model, pointerRef }: AvatarParticlesPr
   const raycasterRef = useRef(new THREE.Raycaster());
   const ndcRef = useRef(new THREE.Vector2());
   const pointsRef = useRef<THREE.Points>(null);
-  const glowOnRef = useRef(0);
+  const nearOnRef = useRef(0);
 
   const reducedMotion = useMemo(
     () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
@@ -383,9 +394,10 @@ export default function AvatarParticles({ model, pointerRef }: AvatarParticlesPr
           uScale: { value: 1 },
           uRayOrigin: { value: new THREE.Vector3() },
           uRayDir: { value: new THREE.Vector3(0, 0, -1) },
-          uGlowRadius: { value: 0.05 },
-          uGlowOn: { value: 0 },
+          uNearRadius: { value: 0.05 },
+          uNearOn: { value: 0 },
           uColor: { value: PARTICLE_COLOR.clone() },
+          uAccent: { value: ACCENT_COLOR.clone() },
         },
       }),
     []
@@ -507,18 +519,18 @@ export default function AvatarParticles({ model, pointerRef }: AvatarParticlesPr
     u.uSize.value = height * 0.0042;
     const persp = camera as THREE.PerspectiveCamera;
     u.uScale.value = (size.height * state.viewport.dpr) / (2 * Math.tan(THREE.MathUtils.degToRad(persp.fov) / 2));
-    u.uGlowRadius.value = height * 0.03;
-    // Ease the glow (and the growth that goes with it) in and out rather than
-    // switching it, so points shrink back smoothly when the cursor leaves.
-    // The last cursor ray is kept while it fades.
-    const glowTarget = pointer && mouseActiveRef.current && next > 0 ? 1 : 0;
-    if (glowTarget) {
+    u.uNearRadius.value = height * 0.03;
+    // Ease the cursor's effect (the accent look and the growth) in and out
+    // rather than switching it, so points change back smoothly when the
+    // cursor leaves. The last cursor ray is kept while it fades.
+    const nearTarget = pointer && mouseActiveRef.current && next > 0 ? 1 : 0;
+    if (nearTarget) {
       setRay(pointer!);
       (u.uRayOrigin.value as THREE.Vector3).copy(raycaster.ray.origin);
       (u.uRayDir.value as THREE.Vector3).copy(raycaster.ray.direction);
     }
-    glowOnRef.current += (glowTarget - glowOnRef.current) * Math.min(1, delta * GLOW_EASE);
-    u.uGlowOn.value = glowOnRef.current;
+    nearOnRef.current += (nearTarget - nearOnRef.current) * Math.min(1, delta * NEAR_EASE);
+    u.uNearOn.value = nearOnRef.current;
   });
 
   if (!data) return null;
