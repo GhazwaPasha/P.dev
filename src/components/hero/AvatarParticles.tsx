@@ -15,17 +15,16 @@ import type { PointerPosition } from './AvatarModel';
  * Touch screens have no hover, so a tap on the avatar plays the same effect
  * for a couple of seconds and then reforms.
  *
- * While the particles are showing, `frozenRef` is set so AvatarModel pauses
- * head tracking and expressions; that keeps the mesh in the exact pose the
- * points were sampled from, so the hand-back to the mesh is seamless. The
- * model's idle breathing and sway keep running, and the particle cloud is
- * moved with them every frame so it breathes like the solid model.
+ * The mesh keeps animating the whole time (head and eye tracking, blinks,
+ * expressions, breathing and sway), and while the particles show they are
+ * re-laid on that live pose every frame, so the cloud follows the cursor and
+ * breathes exactly like the solid model and the hand-back stays seamless.
+ * Only the vertices the particles sit on are re-skinned, to keep that cheap.
  */
 
 interface AvatarParticlesProps {
   model: THREE.Object3D;
   pointerRef: MutableRefObject<PointerPosition | null>;
-  frozenRef: MutableRefObject<boolean>;
 }
 
 /** Points sampled across the visible part of the avatar (desktop / touch). */
@@ -56,6 +55,8 @@ const PARTICLE_COLOR = new THREE.Color('#9cc8ff');
 interface SampledMesh {
   mesh: THREE.Mesh;
   posed: Float32Array;
+  /** Vertices the particles sit on; only these are re-posed each frame. */
+  used: Uint32Array | null;
 }
 
 interface ParticleData {
@@ -147,9 +148,10 @@ const fragmentShader = /* glsl */ `
   }
 `;
 
-function poseMesh(mesh: THREE.Mesh, out: Float32Array, v: THREE.Vector3) {
-  const count = mesh.geometry.attributes.position.count;
-  for (let i = 0; i < count; i++) {
+function poseMesh(mesh: THREE.Mesh, out: Float32Array, v: THREE.Vector3, used: Uint32Array | null = null) {
+  const count = used ? used.length : mesh.geometry.attributes.position.count;
+  for (let k = 0; k < count; k++) {
+    const i = used ? used[k] : k;
     mesh.getVertexPosition(i, v);
     v.applyMatrix4(mesh.matrixWorld);
     out[i * 3] = v.x;
@@ -169,7 +171,7 @@ function buildParticles(model: THREE.Object3D, count: number): ParticleData | nu
     const mesh = node as THREE.Mesh;
     if (!mesh.isMesh || !mesh.geometry?.index || !mesh.geometry.attributes.position) return;
     const posed = new Float32Array(mesh.geometry.attributes.position.count * 3);
-    meshes.push({ mesh, posed });
+    meshes.push({ mesh, posed, used: null });
   });
   if (!meshes.length) return null;
 
@@ -241,6 +243,19 @@ function buildParticles(model: THREE.Object3D, count: number): ParticleData | nu
     seeds[i] = Math.random();
   }
 
+  // Remember which vertices each mesh's particles use, so the per-frame
+  // re-pose skips the rest of the mesh.
+  const usedSets = meshes.map(() => new Set<number>());
+  for (let i = 0; i < count; i++) {
+    const set = usedSets[tri[i * 4]];
+    set.add(tri[i * 4 + 1]);
+    set.add(tri[i * 4 + 2]);
+    set.add(tri[i * 4 + 3]);
+  }
+  meshes.forEach((m, slot) => {
+    m.used = Uint32Array.from(usedSets[slot]);
+  });
+
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   geometry.setAttribute('aNormal', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
@@ -265,7 +280,9 @@ function snapshot(model: THREE.Object3D, data: ParticleData) {
   model.updateMatrixWorld(true);
   data.snapshotInverse.copy(model.matrixWorld).invert();
   const v = new THREE.Vector3();
-  data.meshes.forEach((m) => poseMesh(m.mesh, m.posed, v));
+  data.meshes.forEach((m) => {
+    if (!m.used || m.used.length) poseMesh(m.mesh, m.posed, v, m.used);
+  });
   writePositions(data);
 }
 
@@ -317,7 +334,7 @@ function rayHitsShape(ray: THREE.Ray, data: ParticleData, radius: number) {
   return false;
 }
 
-export default function AvatarParticles({ model, pointerRef, frozenRef }: AvatarParticlesProps) {
+export default function AvatarParticles({ model, pointerRef }: AvatarParticlesProps) {
   const { camera, gl, size } = useThree();
   const [data, setData] = useState<ParticleData | null>(null);
 
@@ -447,16 +464,14 @@ export default function AvatarParticles({ model, pointerRef, frozenRef }: Avatar
 
     const wantParticles = hoverRef.current || t < tapUntilRef.current;
     const prev = progressRef.current;
-    if (wantParticles && prev === 0) {
-      // Start of a dissolve: freeze the mesh and lay the points on its pose.
-      frozenRef.current = true;
-      snapshot(model, data);
-    }
     const next = wantParticles
       ? Math.min(1, prev + delta * DISSOLVE_SPEED)
       : Math.max(0, prev - delta * REFORM_SPEED);
     progressRef.current = next;
-    if (next === 0) frozenRef.current = false;
+    // While the points show, lay them on the model's live pose every frame,
+    // so they follow the cursor (head and eye tracking), blink and breathe
+    // just like the solid model.
+    if (next > 0) snapshot(model, data);
 
     // Points fade in over the mesh first; the mesh hides once most are in,
     // then the points loosen into their drifting cloud.
@@ -466,8 +481,8 @@ export default function AvatarParticles({ model, pointerRef, frozenRef }: Avatar
     const points = pointsRef.current;
     if (points) {
       points.visible = next > 0;
-      // Carry the cloud along with the model's idle breathing and sway since
-      // the snapshot, so the particles move just like the solid model does.
+      // The points are laid out in world space; cancel the parent transform.
+      // (When re-posed this frame, this works out to the identity in world.)
       model.updateMatrix();
       points.matrix.multiplyMatrices(model.matrix, data.snapshotInverse);
     }
