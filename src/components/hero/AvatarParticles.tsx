@@ -58,6 +58,23 @@ const REFORM_SPEED = 1.5;
 const NEAR_GROW = 2.2;
 /** How quickly the cursor's effect (look and growth) fades in and out, per second. */
 const NEAR_EASE = 7;
+/**
+ * Near the cursor the points also spread apart, so the gaps grow with them
+ * and they stay separate dots. Right under the cursor the spacing grows by the
+ * same (1 + NEAR_GROW) as the size; the extra spacing then tapers back to
+ * nothing over this many cursor radii beyond the edge of its reach.
+ */
+const SPREAD_FALLOFF = 3;
+/** Point size, as a share of the avatar's height. */
+const POINT_SIZE = 0.0042;
+/**
+ * Where the points are packed more tightly than their grown size allows (the
+ * face, mainly), the points that would crowd their neighbours fade out near
+ * the cursor. The ones that stay are at least this many point sizes apart
+ * (seen from the front, before spreading), so with the spread they keep a
+ * clear gap between them.
+ */
+const KEEP_SPACING = 1.45;
 /** The colour particles near the cursor take on: a deeper, more saturated blue. */
 const ACCENT_COLOR = new THREE.Color('#2f7bff');
 /** The one colour every particle uses: a light blue that fits the site's accent. */
@@ -98,6 +115,7 @@ const vertexShader = /* glsl */ `
   attribute vec3 aNormal;
   attribute vec3 aDir;
   attribute float aSeed;
+  attribute float aKeep;
 
   varying float vAlpha;
   varying float vShade;
@@ -106,21 +124,41 @@ const vertexShader = /* glsl */ `
   void main() {
     vec3 p = position;
 
+    // How close each particle is to the cursor's ray, 1 right under it and 0
+    // at the edge of its reach. Measured on the resting surface.
+    vec3 toP = p - uRayOrigin;
+    vec3 perp = toP - uRayDir * dot(toP, uRayDir);
+    float d = length(perp);
+    float on = uNearOn * uLoose;
+    vNear = (1.0 - smoothstep(0.0, uNearRadius, d)) * on;
+
     // Gentle per-particle drift; zero at uLoose = 0 so the dissolve starts
-    // exactly on the mesh surface.
+    // exactly on the mesh surface. Points near the cursor hold still, so they
+    // keep their even spacing.
     float t = uTime * 0.9 + aSeed * 6.2831;
     vec3 wobble = vec3(
       sin(t * 1.3 + aSeed * 11.0),
       cos(t * 1.1 + aSeed * 7.0),
       sin(t * 0.8 + aSeed * 3.0)
     );
-    p += (aDir * (0.6 + 0.4 * sin(t)) + wobble * 0.45) * uDrift * uLoose;
+    p += (aDir * (0.6 + 0.4 * sin(t)) + wobble * 0.45) * uDrift * uLoose * (1.0 - vNear);
 
-    // How close each particle is to the cursor's ray, 1 right under it and 0
-    // at the edge of its reach (nothing moves aside).
-    vec3 toP = p - uRayOrigin;
-    float d = length(toP - uRayDir * dot(toP, uRayDir));
-    vNear = (1.0 - smoothstep(0.0, uNearRadius, d)) * uNearOn * uLoose;
+    // Spread the points apart around the cursor, like a magnifying lens, so
+    // the gaps between them grow as fast as the points do. Inside the reach
+    // the spacing at each distance grows by the same factor as the size
+    // there; beyond it the extra spacing tapers back to nothing.
+    float k = ${NEAR_GROW.toFixed(2)} * on;
+    float R = uNearRadius;
+    float x = clamp(d / R, 0.0, 1.0);
+    float spread = d <= R
+      ? k * R * (x - x * x * x + 0.5 * x * x * x * x)
+      : 0.5 * k * R * (1.0 - smoothstep(R, R * (1.0 + ${SPREAD_FALLOFF.toFixed(1)}), d));
+    p += perp / max(d, 1e-6) * spread;
+
+    // Where the points sit closer together than their size (the face), the
+    // ones that would crowd their neighbours fade out near the cursor, so the
+    // ones left are separate dots with clear gaps rather than a solid ball.
+    float show = aKeep > 0.5 ? 1.0 : 1.0 - smoothstep(0.08, 0.4, vNear);
 
     // One colour for every point, with light shading by which way the surface
     // faces, so features like the nose, eyes and glasses still read.
@@ -130,7 +168,7 @@ const vertexShader = /* glsl */ `
     // Staggered reveal so the dissolve shimmers in rather than popping.
     float start = aSeed * 0.55;
     float r = smoothstep(start, start + 0.45, uReveal);
-    vAlpha = r;
+    vAlpha = r * show;
 
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mv;
@@ -138,7 +176,7 @@ const vertexShader = /* glsl */ `
     // Points near the cursor also grow, up to (1 + NEAR_GROW) times their size
     // right under it, tapering off with distance, so the closest are biggest.
     float grow = 1.0 + vNear * ${NEAR_GROW.toFixed(2)};
-    gl_PointSize = uSize * uScale * sizeJitter * (0.6 + 0.4 * r) * grow / max(-mv.z, 1e-4);
+    gl_PointSize = uSize * uScale * sizeJitter * (0.6 + 0.4 * r) * grow * show / max(-mv.z, 1e-4);
   }
 `;
 
@@ -283,6 +321,7 @@ function buildParticles(model: THREE.Object3D, count: number): ParticleData | nu
   geometry.setAttribute('aNormal', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   geometry.setAttribute('aDir', new THREE.BufferAttribute(dirs, 3));
   geometry.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
+  geometry.setAttribute('aKeep', new THREE.BufferAttribute(new Float32Array(count), 1));
 
   const data: ParticleData = {
     meshes,
@@ -294,7 +333,55 @@ function buildParticles(model: THREE.Object3D, count: number): ParticleData | nu
     snapshotInverse: new THREE.Matrix4().copy(model.matrixWorld).invert(),
   };
   writePositions(data);
+  pickSpacedSubset(data, height * POINT_SIZE * KEEP_SPACING);
   return data;
+}
+
+/**
+ * Marks an evenly spread subset of the points (seen from the front) that are
+ * at least `minGap` apart, visiting the points in random order and keeping
+ * each one that has no kept point that close. Points in sparse areas are all
+ * kept; in dense areas (the face) only about one in a few is. Done once, on
+ * the resting pose; the cursor fades out the rest near it.
+ */
+function pickSpacedSubset(data: ParticleData, minGap: number) {
+  const pos = (data.geometry.attributes.position as THREE.BufferAttribute).array as Float32Array;
+  const attr = data.geometry.attributes.aKeep as THREE.BufferAttribute;
+  const keep = attr.array as Float32Array;
+  const cells = new Map<string, number[]>();
+  const key = (x: number, y: number) => `${x},${y}`;
+  const r2 = minGap * minGap;
+  // The seeds are random, so sorting by them gives a random visiting order.
+  const seeds = (data.geometry.attributes.aSeed as THREE.BufferAttribute).array as Float32Array;
+  const order = Array.from({ length: data.count }, (_, i) => i).sort((a, b) => seeds[a] - seeds[b]);
+  for (const i of order) {
+    const x = pos[i * 3];
+    const y = pos[i * 3 + 1];
+    const cx = Math.floor(x / minGap);
+    const cy = Math.floor(y / minGap);
+    let clear = true;
+    for (let dx = -1; dx <= 1 && clear; dx++)
+      for (let dy = -1; dy <= 1 && clear; dy++) {
+        const list = cells.get(key(cx + dx, cy + dy));
+        if (!list) continue;
+        for (const j of list) {
+          const ex = pos[j * 3] - x;
+          const ey = pos[j * 3 + 1] - y;
+          if (ex * ex + ey * ey < r2) {
+            clear = false;
+            break;
+          }
+        }
+      }
+    keep[i] = clear ? 1 : 0;
+    if (clear) {
+      const k = key(cx, cy);
+      const list = cells.get(k);
+      if (list) list.push(i);
+      else cells.set(k, [i]);
+    }
+  }
+  attr.needsUpdate = true;
 }
 
 /** Re-poses the source meshes and moves every particle onto the current surface. */
@@ -516,7 +603,7 @@ export default function AvatarParticles({ model, pointerRef }: AvatarParticlesPr
     u.uReveal.value = reveal;
     u.uLoose.value = loose;
     u.uDrift.value = reducedMotion ? 0 : height * 0.007;
-    u.uSize.value = height * 0.0042;
+    u.uSize.value = height * POINT_SIZE;
     const persp = camera as THREE.PerspectiveCamera;
     u.uScale.value = (size.height * state.viewport.dpr) / (2 * Math.tan(THREE.MathUtils.degToRad(persp.fov) / 2));
     u.uNearRadius.value = height * 0.03;
