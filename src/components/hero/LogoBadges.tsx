@@ -58,8 +58,6 @@ function arcOffset(i: number, n: number) {
 const FALLBACK_CARD_HALF_HEIGHT = 77;
 const CARD_GAP = 28;
 const FALLBACK_CARD_RIGHT = 64;
-// Deliberate nudge off dead-center, to the right, purely by eye.
-const CENTER_NUDGE = 24;
 
 /**
  * Logo badges + their tech-stack fans, one flex row of plain `.group`
@@ -90,7 +88,7 @@ export default function LogoBadges() {
         // `translateX(-50%)` re-centers the row (of whatever width its
         // content naturally comes out to) on that point instead of putting
         // its left edge there.
-        left: `calc(100% - var(--card-center-right, ${FALLBACK_CARD_RIGHT}px) + ${CENTER_NUDGE}px)`,
+        left: `calc(100% - var(--card-center-right, ${FALLBACK_CARD_RIGHT}px))`,
         transform: 'translateX(-50%)',
         gap: BADGE_GAP,
       }}
