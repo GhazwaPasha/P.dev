@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { Canvas } from '@react-three/fiber';
 import AvatarModel, { type PointerPosition } from './AvatarModel';
+import AvatarParticles from './AvatarParticles';
 import { useAvatarLoader } from './useAvatarLoader';
 import { withBase } from '../../lib/assetPath';
 import styles from './AvatarHero.module.css';
@@ -15,6 +16,7 @@ import styles from './AvatarHero.module.css';
 export default function AvatarHero() {
   const { status, gltf } = useAvatarLoader();
   const pointerRef = useRef<PointerPosition | null>(null);
+  const frozenRef = useRef(false);
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
@@ -47,7 +49,10 @@ export default function AvatarHero() {
         <ambientLight intensity={0.8} />
         <directionalLight position={[3, 5, 4]} intensity={1.4} />
         <directionalLight position={[-4, 2, -3]} intensity={0.9} color="#8fb8ff" />
-        <AvatarModel gltf={gltf} pointerRef={pointerRef} />
+        <AvatarModel gltf={gltf} pointerRef={pointerRef} frozenRef={frozenRef}>
+          {/* Hover (or tap, on touch) dissolves the avatar into particles. */}
+          <AvatarParticles model={gltf.scene} pointerRef={pointerRef} frozenRef={frozenRef} />
+        </AvatarModel>
       </Canvas>
     </div>
   );
