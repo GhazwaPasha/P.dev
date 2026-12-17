@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type MutableRefObject } from 'react';
+import { useLayoutEffect, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -12,6 +12,14 @@ export interface PointerPosition {
 interface AvatarModelProps {
   gltf: GLTF;
   pointerRef: MutableRefObject<PointerPosition | null>;
+  /**
+   * Set by AvatarParticles while the avatar is shown as particles: the idle
+   * and head-tracking animation pauses so the mesh stays in the exact pose
+   * the particles were sampled from, and the hand-back is seamless.
+   */
+  frozenRef?: MutableRefObject<boolean>;
+  /** Rendered once the one-time setup below has posed and placed the model. */
+  children?: ReactNode;
 }
 
 interface BlinkTarget {
@@ -19,7 +27,7 @@ interface BlinkTarget {
   index: number;
 }
 
-export default function AvatarModel({ gltf, pointerRef }: AvatarModelProps) {
+export default function AvatarModel({ gltf, pointerRef, frozenRef, children }: AvatarModelProps) {
   const { camera, gl } = useThree();
   const model = gltf.scene;
 
@@ -175,7 +183,7 @@ export default function AvatarModel({ gltf, pointerRef }: AvatarModelProps) {
   }, [model, camera]);
 
   useFrame((state, delta) => {
-    if (!hasSetupRef.current) return;
+    if (!hasSetupRef.current || frozenRef?.current) return;
     const t = state.clock.getElapsedTime();
     const size = sizeRef.current;
 
@@ -301,5 +309,10 @@ export default function AvatarModel({ gltf, pointerRef }: AvatarModelProps) {
     }
   });
 
-  return ready ? <primitive object={model} /> : null;
+  return ready ? (
+    <>
+      <primitive object={model} />
+      {children}
+    </>
+  ) : null;
 }
