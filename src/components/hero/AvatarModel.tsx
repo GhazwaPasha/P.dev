@@ -12,12 +12,6 @@ export interface PointerPosition {
 interface AvatarModelProps {
   gltf: GLTF;
   pointerRef: MutableRefObject<PointerPosition | null>;
-  /**
-   * Set by AvatarParticles while the avatar is shown as particles: the idle
-   * and head-tracking animation pauses so the mesh stays in the exact pose
-   * the particles were sampled from, and the hand-back is seamless.
-   */
-  frozenRef?: MutableRefObject<boolean>;
   /** Rendered once the one-time setup below has posed and placed the model. */
   children?: ReactNode;
 }
@@ -27,7 +21,7 @@ interface BlinkTarget {
   index: number;
 }
 
-export default function AvatarModel({ gltf, pointerRef, frozenRef, children }: AvatarModelProps) {
+export default function AvatarModel({ gltf, pointerRef, children }: AvatarModelProps) {
   const { camera, gl } = useThree();
   const model = gltf.scene;
 
@@ -183,7 +177,7 @@ export default function AvatarModel({ gltf, pointerRef, frozenRef, children }: A
   }, [model, camera]);
 
   useFrame((state, delta) => {
-    if (!hasSetupRef.current || frozenRef?.current) return;
+    if (!hasSetupRef.current) return;
     const t = state.clock.getElapsedTime();
     const size = sizeRef.current;
 

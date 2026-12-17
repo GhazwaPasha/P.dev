@@ -18,6 +18,8 @@
   color: var(--color-label);
   text-shadow: var(--glass-text-shadow);
   text-decoration: none;
+  /* Small surface: a deeper squish on press reads better than the cards'. */
+  --glass-squish: 0.94;
 }
 
 /* Interactive variant of `.pill` above, for pills that are actual links —
@@ -28,7 +30,15 @@
    secondary/indigo accent — see tokens.css: blue stays reserved for
    in-site navigation and focus. */
 .pillLink {
-  transition: color 200ms ease, border-color 200ms ease, transform 150ms ease;
+  /* Keeps the shared glass transitions (hover lift, press squish, highlight)
+     and adds the colour change. */
+  transition:
+    color 200ms ease,
+    border-color 200ms ease,
+    --glass-glow 320ms ease,
+    translate 320ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    scale 260ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 320ms ease;
 }
 
 .pillLink:hover {
@@ -39,10 +49,6 @@
      not the mid-tone one tuned for a solid background. */
   color: var(--color-accent-secondary-onglass);
   border-color: var(--color-accent-secondary-onglass);
-}
-
-.pillLink:active {
-  transform: scale(0.96);
 }
 
 .pillLink:focus-visible {
