@@ -49,6 +49,14 @@ const HIT_REFRESH_SECONDS = 0.2;
 /** Speed of the dissolve / reform transition (progress units per second). */
 const DISSOLVE_SPEED = 1.7;
 const REFORM_SPEED = 1.5;
+/**
+ * How much the glowing points near the cursor grow: right under the cursor a
+ * point is (1 + GLOW_GROW) times its normal size, tapering to normal at the
+ * edge of the glow.
+ */
+const GLOW_GROW = 2.2;
+/** How quickly the glow (and growth) fades in and out, per second. */
+const GLOW_EASE = 7;
 /** The one colour every particle uses: a light blue that fits the site's accent. */
 const PARTICLE_COLOR = new THREE.Color('#9cc8ff');
 
@@ -123,7 +131,10 @@ const vertexShader = /* glsl */ `
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mv;
     float sizeJitter = 0.8 + 0.4 * fract(aSeed * 17.31);
-    gl_PointSize = uSize * uScale * sizeJitter * (0.6 + 0.4 * r) * (1.0 + vGlow * 0.6) / max(-mv.z, 1e-4);
+    // Glowing points also grow, up to (1 + GLOW_GROW) times their size right under
+    // the cursor, tapering off with the glow, so the closest are the biggest.
+    float grow = 1.0 + vGlow * ${GLOW_GROW.toFixed(2)};
+    gl_PointSize = uSize * uScale * sizeJitter * (0.6 + 0.4 * r) * grow / max(-mv.z, 1e-4);
   }
 `;
 
@@ -349,6 +360,7 @@ export default function AvatarParticles({ model, pointerRef }: AvatarParticlesPr
   const raycasterRef = useRef(new THREE.Raycaster());
   const ndcRef = useRef(new THREE.Vector2());
   const pointsRef = useRef<THREE.Points>(null);
+  const glowOnRef = useRef(0);
 
   const reducedMotion = useMemo(
     () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
@@ -496,14 +508,17 @@ export default function AvatarParticles({ model, pointerRef }: AvatarParticlesPr
     const persp = camera as THREE.PerspectiveCamera;
     u.uScale.value = (size.height * state.viewport.dpr) / (2 * Math.tan(THREE.MathUtils.degToRad(persp.fov) / 2));
     u.uGlowRadius.value = height * 0.03;
-    if (pointer && mouseActiveRef.current && next > 0) {
-      setRay(pointer);
+    // Ease the glow (and the growth that goes with it) in and out rather than
+    // switching it, so points shrink back smoothly when the cursor leaves.
+    // The last cursor ray is kept while it fades.
+    const glowTarget = pointer && mouseActiveRef.current && next > 0 ? 1 : 0;
+    if (glowTarget) {
+      setRay(pointer!);
       (u.uRayOrigin.value as THREE.Vector3).copy(raycaster.ray.origin);
       (u.uRayDir.value as THREE.Vector3).copy(raycaster.ray.direction);
-      u.uGlowOn.value = 1;
-    } else {
-      u.uGlowOn.value = 0;
     }
+    glowOnRef.current += (glowTarget - glowOnRef.current) * Math.min(1, delta * GLOW_EASE);
+    u.uGlowOn.value = glowOnRef.current;
   });
 
   if (!data) return null;
