@@ -7,17 +7,19 @@ import type { PointerPosition } from './AvatarModel';
  * Hover-to-particles effect for the hero avatar.
  *
  * The avatar renders as the normal mesh until the cursor touches it. On touch
- * it dissolves into a cloud of points that keeps the avatar's exact shape and
- * colours (sampled from its own skinned, posed surface and textures), drifts
- * gently, and parts around the cursor. When the cursor leaves, the points
+ * it dissolves into a cloud of light blue points that keeps the avatar's exact
+ * shape (sampled from its own skinned, posed surface, denser on the face and
+ * glasses so they read clearly) and drifts gently. Points near the cursor glow. When the cursor leaves, the points
  * settle back onto the surface and the mesh takes over again.
  *
  * Touch screens have no hover, so a tap on the avatar plays the same effect
  * for a couple of seconds and then reforms.
  *
  * While the particles are showing, `frozenRef` is set so AvatarModel pauses
- * its idle/head-tracking animation; that keeps the mesh in the exact pose the
- * points were sampled from, so the hand-back to the mesh is seamless.
+ * head tracking and expressions; that keeps the mesh in the exact pose the
+ * points were sampled from, so the hand-back to the mesh is seamless. The
+ * model's idle breathing and sway keep running, and the particle cloud is
+ * moved with them every frame so it breathes like the solid model.
  */
 
 interface AvatarParticlesProps {
@@ -27,8 +29,14 @@ interface AvatarParticlesProps {
 }
 
 /** Points sampled across the visible part of the avatar (desktop / touch). */
-const PARTICLE_COUNT_DESKTOP = 26000;
-const PARTICLE_COUNT_MOBILE = 14000;
+const PARTICLE_COUNT_DESKTOP = 9000;
+const PARTICLE_COUNT_MOBILE = 6000;
+/**
+ * Extra sampling density for the face, eyes, teeth and glasses, so the face
+ * and glasses read clearly with fewer, bigger points.
+ */
+const DETAIL_WEIGHT = 3.5;
+const DETAIL_PART = /head|eye|teeth|glass|skin/i;
 /** Only the upper body is in frame (see cameraFraming.ts), so skip below this. */
 const VISIBLE_FROM = 0.55;
 /** Points used for the cheap cursor hit test against the avatar's shape. */
@@ -42,8 +50,8 @@ const HIT_REFRESH_SECONDS = 0.2;
 /** Speed of the dissolve / reform transition (progress units per second). */
 const DISSOLVE_SPEED = 1.7;
 const REFORM_SPEED = 1.5;
-/** Soft blue tint mixed into the particle colours (matches --color-accent). */
-const GLOW_COLOR = new THREE.Color('#5b8def');
+/** The one colour every particle uses: a light blue that fits the site's accent. */
+const PARTICLE_COLOR = new THREE.Color('#9cc8ff');
 
 interface SampledMesh {
   mesh: THREE.Mesh;
@@ -59,6 +67,8 @@ interface ParticleData {
   geometry: THREE.BufferGeometry;
   count: number;
   hitStride: number;
+  /** Inverse of the model's transform when the points were last laid out. */
+  snapshotInverse: THREE.Matrix4;
 }
 
 const vertexShader = /* glsl */ `
@@ -70,15 +80,16 @@ const vertexShader = /* glsl */ `
   uniform float uScale;
   uniform vec3 uRayOrigin;
   uniform vec3 uRayDir;
-  uniform float uPushRadius;
-  uniform float uPushOn;
+  uniform float uGlowRadius;
+  uniform float uGlowOn;
 
-  attribute vec3 aColor;
+  attribute vec3 aNormal;
   attribute vec3 aDir;
   attribute float aSeed;
 
-  varying vec3 vColor;
   varying float vAlpha;
+  varying float vShade;
+  varying float vGlow;
 
   void main() {
     vec3 p = position;
@@ -93,69 +104,48 @@ const vertexShader = /* glsl */ `
     );
     p += (aDir * (0.6 + 0.4 * sin(t)) + wobble * 0.45) * uDrift * uLoose;
 
-    // Part the cloud around the cursor's ray.
+    // Glow on the particles nearest the cursor's ray (nothing moves aside).
     vec3 toP = p - uRayOrigin;
-    vec3 closest = uRayOrigin + uRayDir * dot(toP, uRayDir);
-    vec3 away = p - closest;
-    float d = length(away);
-    float push = (1.0 - smoothstep(0.0, uPushRadius, d)) * uPushOn * uLoose;
-    p += (away / max(d, 1e-5)) * push * uPushRadius * 0.7;
+    float d = length(toP - uRayDir * dot(toP, uRayDir));
+    vGlow = (1.0 - smoothstep(0.0, uGlowRadius, d)) * uGlowOn * uLoose;
+
+    // One colour for every point, with light shading by which way the surface
+    // faces, so features like the nose, eyes and glasses still read.
+    vec3 n = normalize(normalMatrix * aNormal);
+    vShade = 0.72 + 0.28 * abs(n.z);
 
     // Staggered reveal so the dissolve shimmers in rather than popping.
     float start = aSeed * 0.55;
     float r = smoothstep(start, start + 0.45, uReveal);
     vAlpha = r;
-    vColor = aColor;
 
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mv;
-    float sizeJitter = 0.65 + 0.7 * fract(aSeed * 17.31);
-    gl_PointSize = uSize * uScale * sizeJitter * (0.6 + 0.4 * r) / max(-mv.z, 1e-4);
+    float sizeJitter = 0.8 + 0.4 * fract(aSeed * 17.31);
+    gl_PointSize = uSize * uScale * sizeJitter * (0.6 + 0.4 * r) * (1.0 + vGlow * 0.6) / max(-mv.z, 1e-4);
   }
 `;
 
 const fragmentShader = /* glsl */ `
-  varying vec3 vColor;
+  uniform vec3 uColor;
+
   varying float vAlpha;
+  varying float vShade;
+  varying float vGlow;
 
   void main() {
     vec2 c = gl_PointCoord - 0.5;
     float d = length(c);
     if (d > 0.5) discard;
-    float soft = 1.0 - smoothstep(0.25, 0.5, d);
-    gl_FragColor = vec4(vColor, vAlpha * soft);
-    // Same tone mapping and output colour space as the lit mesh, so the
-    // points match its colours instead of looking washed out or oversaturated.
+    float soft = 1.0 - smoothstep(0.3, 0.5, d);
+    vec3 col = uColor * vShade;
+    col = mix(col, vec3(1.0), vGlow * 0.75) * (1.0 + vGlow * 1.2);
+    gl_FragColor = vec4(col, vAlpha * soft);
+    // Same tone mapping and output colour space as the lit mesh.
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }
 `;
-
-/** Reads a texture's pixels once (downscaled) so particles can copy its colours. */
-const pixelCache = new WeakMap<object, { data: Uint8ClampedArray; w: number; h: number } | null>();
-function readPixels(texture: THREE.Texture | null | undefined) {
-  const image = texture?.image as (CanvasImageSource & { width: number; height: number }) | undefined;
-  if (!image || !image.width || !image.height) return null;
-  if (pixelCache.has(image)) return pixelCache.get(image) ?? null;
-  let result: { data: Uint8ClampedArray; w: number; h: number } | null = null;
-  try {
-    const scale = Math.min(1, 512 / Math.max(image.width, image.height));
-    const w = Math.max(1, Math.round(image.width * scale));
-    const h = Math.max(1, Math.round(image.height * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (ctx) {
-      ctx.drawImage(image, 0, 0, w, h);
-      result = { data: ctx.getImageData(0, 0, w, h).data, w, h };
-    }
-  } catch {
-    result = null;
-  }
-  pixelCache.set(image, result);
-  return result;
-}
 
 function poseMesh(mesh: THREE.Mesh, out: Float32Array, v: THREE.Vector3) {
   const count = mesh.geometry.attributes.position.count;
@@ -186,8 +176,8 @@ function buildParticles(model: THREE.Object3D, count: number): ParticleData | nu
   const v = new THREE.Vector3();
   meshes.forEach((m) => poseMesh(m.mesh, m.posed, v));
 
-  // Area-weighted triangle table over the visible part of the body. Mostly
-  // transparent materials (the glasses' lenses) get proportionally fewer points.
+  // Area-weighted triangle table over the visible part of the body, with the
+  // face, eyes and glasses weighted up so they come out sharper.
   const triMesh: number[] = [];
   const triIdx: number[] = [];
   const cdf: number[] = [];
@@ -198,7 +188,7 @@ function buildParticles(model: THREE.Object3D, count: number): ParticleData | nu
   meshes.forEach((m, slot) => {
     const index = m.mesh.geometry.index!;
     const mat = (Array.isArray(m.mesh.material) ? m.mesh.material[0] : m.mesh.material) as THREE.Material;
-    const weight = mat.transparent ? Math.max(mat.opacity, 0.15) : 1;
+    const weight = DETAIL_PART.test(m.mesh.name) || DETAIL_PART.test(mat.name || '') ? DETAIL_WEIGHT : 1;
     const p = m.posed;
     for (let i = 0; i < index.count; i += 3) {
       const ia = index.getX(i);
@@ -220,12 +210,8 @@ function buildParticles(model: THREE.Object3D, count: number): ParticleData | nu
 
   const tri = new Uint32Array(count * 4);
   const bary = new Float32Array(count * 3);
-  const colors = new Float32Array(count * 3);
   const dirs = new Float32Array(count * 3);
   const seeds = new Float32Array(count);
-  const color = new THREE.Color();
-  const texel = new THREE.Color();
-  const glowMix = 0.18;
 
   for (let i = 0; i < count; i++) {
     const r = Math.random() * total;
@@ -250,30 +236,6 @@ function buildParticles(model: THREE.Object3D, count: number): ParticleData | nu
     tri.set([slot, ia, ib, ic], i * 4);
     bary.set([s, u, w], i * 3);
 
-    // Colour: the material's base colour times its texture at this point.
-    const mesh = meshes[slot].mesh;
-    const mat = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as THREE.MeshStandardMaterial;
-    // Working in linear space, like the mesh's own shading.
-    color.set(1, 1, 1);
-    if (mat.color) color.copy(mat.color);
-    const uvAttr = mesh.geometry.attributes.uv as THREE.BufferAttribute | undefined;
-    const pixels = uvAttr ? readPixels(mat.map) : null;
-    if (uvAttr && pixels) {
-      let tu = uvAttr.getX(ia) * s + uvAttr.getX(ib) * u + uvAttr.getX(ic) * w;
-      let tv = uvAttr.getY(ia) * s + uvAttr.getY(ib) * u + uvAttr.getY(ic) * w;
-      tu -= Math.floor(tu);
-      tv -= Math.floor(tv);
-      if (mat.map?.flipY) tv = 1 - tv;
-      const px = Math.min(pixels.w - 1, Math.floor(tu * pixels.w));
-      const py = Math.min(pixels.h - 1, Math.floor(tv * pixels.h));
-      const o = (py * pixels.w + px) * 4;
-      // Texture pixels are sRGB; setRGB converts them to the working space.
-      texel.setRGB(pixels.data[o] / 255, pixels.data[o + 1] / 255, pixels.data[o + 2] / 255, THREE.SRGBColorSpace);
-      color.multiply(texel);
-    }
-    color.lerp(GLOW_COLOR, glowMix);
-    colors.set([Math.min(1, color.r * 1.12), Math.min(1, color.g * 1.12), Math.min(1, color.b * 1.12)], i * 3);
-
     v.randomDirection();
     dirs.set([v.x, v.y, v.z], i * 3);
     seeds[i] = Math.random();
@@ -281,7 +243,7 @@ function buildParticles(model: THREE.Object3D, count: number): ParticleData | nu
 
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
-  geometry.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+  geometry.setAttribute('aNormal', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   geometry.setAttribute('aDir', new THREE.BufferAttribute(dirs, 3));
   geometry.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
 
@@ -292,6 +254,7 @@ function buildParticles(model: THREE.Object3D, count: number): ParticleData | nu
     geometry,
     count,
     hitStride: Math.max(1, Math.floor(count / HIT_TEST_POINTS)),
+    snapshotInverse: new THREE.Matrix4().copy(model.matrixWorld).invert(),
   };
   writePositions(data);
   return data;
@@ -300,6 +263,7 @@ function buildParticles(model: THREE.Object3D, count: number): ParticleData | nu
 /** Re-poses the source meshes and moves every particle onto the current surface. */
 function snapshot(model: THREE.Object3D, data: ParticleData) {
   model.updateMatrixWorld(true);
+  data.snapshotInverse.copy(model.matrixWorld).invert();
   const v = new THREE.Vector3();
   data.meshes.forEach((m) => poseMesh(m.mesh, m.posed, v));
   writePositions(data);
@@ -308,6 +272,8 @@ function snapshot(model: THREE.Object3D, data: ParticleData) {
 function writePositions(data: ParticleData) {
   const attr = data.geometry.attributes.position as THREE.BufferAttribute;
   const out = attr.array as Float32Array;
+  const normalAttr = data.geometry.attributes.aNormal as THREE.BufferAttribute;
+  const nOut = normalAttr.array as Float32Array;
   const { tri, bary, meshes } = data;
   for (let i = 0; i < data.count; i++) {
     const p = meshes[tri[i * 4]].posed;
@@ -320,8 +286,23 @@ function writePositions(data: ParticleData) {
     out[i * 3] = p[ia] * s + p[ib] * u + p[ic] * w;
     out[i * 3 + 1] = p[ia + 1] * s + p[ib + 1] * u + p[ic + 1] * w;
     out[i * 3 + 2] = p[ia + 2] * s + p[ib + 2] * u + p[ic + 2] * w;
+    // Face normal of the posed triangle, for the light shading in the shader.
+    const e1x = p[ib] - p[ia];
+    const e1y = p[ib + 1] - p[ia + 1];
+    const e1z = p[ib + 2] - p[ia + 2];
+    const e2x = p[ic] - p[ia];
+    const e2y = p[ic + 1] - p[ia + 1];
+    const e2z = p[ic + 2] - p[ia + 2];
+    const nx = e1y * e2z - e1z * e2y;
+    const ny = e1z * e2x - e1x * e2z;
+    const nz = e1x * e2y - e1y * e2x;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nOut[i * 3] = nx / len;
+    nOut[i * 3 + 1] = ny / len;
+    nOut[i * 3 + 2] = nz / len;
   }
   attr.needsUpdate = true;
+  normalAttr.needsUpdate = true;
 }
 
 /** True if the ray passes within `radius` of any of the sampled hit-test points. */
@@ -373,8 +354,9 @@ export default function AvatarParticles({ model, pointerRef, frozenRef }: Avatar
           uScale: { value: 1 },
           uRayOrigin: { value: new THREE.Vector3() },
           uRayDir: { value: new THREE.Vector3(0, 0, -1) },
-          uPushRadius: { value: 0.05 },
-          uPushOn: { value: 0 },
+          uGlowRadius: { value: 0.05 },
+          uGlowOn: { value: 0 },
+          uColor: { value: PARTICLE_COLOR.clone() },
         },
       }),
     []
@@ -448,7 +430,7 @@ export default function AvatarParticles({ model, pointerRef, frozenRef }: Avatar
     let inside = false;
     if (pointer && mouseActiveRef.current) {
       setRay(pointer);
-      // Once dissolved, the points drift and part, so be a little more generous.
+      // Once dissolved, the points drift a little, so be a little more generous.
       inside = rayHitsShape(raycaster.ray, data, hitRadius * (progressRef.current > 0 ? 1.8 : 1));
     }
     if (inside) lastInsideRef.current = t;
@@ -481,24 +463,31 @@ export default function AvatarParticles({ model, pointerRef, frozenRef }: Avatar
     const reveal = THREE.MathUtils.smoothstep(next, 0, 0.6);
     const loose = THREE.MathUtils.smoothstep(next, 0.45, 1);
     model.visible = next < 0.45;
-    if (pointsRef.current) pointsRef.current.visible = next > 0;
+    const points = pointsRef.current;
+    if (points) {
+      points.visible = next > 0;
+      // Carry the cloud along with the model's idle breathing and sway since
+      // the snapshot, so the particles move just like the solid model does.
+      model.updateMatrix();
+      points.matrix.multiplyMatrices(model.matrix, data.snapshotInverse);
+    }
 
     const u = material.uniforms;
     u.uTime.value = t;
     u.uReveal.value = reveal;
     u.uLoose.value = loose;
     u.uDrift.value = reducedMotion ? 0 : height * 0.007;
-    u.uSize.value = height * 0.002;
+    u.uSize.value = height * 0.0042;
     const persp = camera as THREE.PerspectiveCamera;
     u.uScale.value = (size.height * state.viewport.dpr) / (2 * Math.tan(THREE.MathUtils.degToRad(persp.fov) / 2));
-    u.uPushRadius.value = height * 0.035;
+    u.uGlowRadius.value = height * 0.03;
     if (pointer && mouseActiveRef.current && next > 0) {
       setRay(pointer);
       (u.uRayOrigin.value as THREE.Vector3).copy(raycaster.ray.origin);
       (u.uRayDir.value as THREE.Vector3).copy(raycaster.ray.direction);
-      u.uPushOn.value = reducedMotion ? 0 : 1;
+      u.uGlowOn.value = 1;
     } else {
-      u.uPushOn.value = 0;
+      u.uGlowOn.value = 0;
     }
   });
 
@@ -509,6 +498,7 @@ export default function AvatarParticles({ model, pointerRef, frozenRef }: Avatar
       geometry={data.geometry}
       material={material}
       frustumCulled={false}
+      matrixAutoUpdate={false}
       renderOrder={1}
       visible={false}
     />

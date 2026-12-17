@@ -13,9 +13,10 @@ interface AvatarModelProps {
   gltf: GLTF;
   pointerRef: MutableRefObject<PointerPosition | null>;
   /**
-   * Set by AvatarParticles while the avatar is shown as particles: the idle
-   * and head-tracking animation pauses so the mesh stays in the exact pose
-   * the particles were sampled from, and the hand-back is seamless.
+   * Set by AvatarParticles while the avatar is shown as particles: head
+   * tracking, blinking and expressions pause so the mesh keeps the exact pose
+   * the particles were sampled from (and the hand-back is seamless). The idle
+   * breathing/sway keeps running, and the particles follow it.
    */
   frozenRef?: MutableRefObject<boolean>;
   /** Rendered once the one-time setup below has posed and placed the model. */
@@ -183,7 +184,7 @@ export default function AvatarModel({ gltf, pointerRef, frozenRef, children }: A
   }, [model, camera]);
 
   useFrame((state, delta) => {
-    if (!hasSetupRef.current || frozenRef?.current) return;
+    if (!hasSetupRef.current) return;
     const t = state.clock.getElapsedTime();
     const size = sizeRef.current;
 
@@ -192,6 +193,7 @@ export default function AvatarModel({ gltf, pointerRef, frozenRef, children }: A
     model.rotation.z = Math.sin(t * 0.55) * 0.02;
     const breathe = 1 + Math.sin(t * 1.4) * 0.003;
     model.scale.set(breathe, 1, breathe);
+    if (frozenRef?.current) return;
 
     // Blink: independent timer, randomized jitter, triangular envelope.
     const blinkTargets = blinkTargetsRef.current;
