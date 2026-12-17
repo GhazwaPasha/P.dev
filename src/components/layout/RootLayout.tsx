@@ -2,6 +2,7 @@ import { Suspense, useEffect } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import BackgroundBlobs from './BackgroundBlobs';
 import NavPill from './NavPill';
+import { useGlassPointer } from '../glass/useGlassPointer';
 import styles from './RootLayout.module.css';
 
 // Prefetch the *other* routes' lazy chunks (see App.tsx for why all three
@@ -42,6 +43,8 @@ function onIdle(cb: () => void): () => void {
  */
 export default function RootLayout() {
   const { pathname } = useLocation();
+  // Liquid-glass highlights follow the cursor on every page.
+  useGlassPointer();
 
   useEffect(
     () =>
